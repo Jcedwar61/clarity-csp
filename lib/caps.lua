@@ -33,7 +33,17 @@ caps.exists = exists
 function caps.buildCode()
   if isFn('ac.getPatchVersionCode') then
     local ok, v = pcall(ac.getPatchVersionCode)
-    if ok and type(v) == 'number' then return v end
+    -- May come back as a LuaJIT 64-bit integer (cdata) rather than a plain number.
+    local n = ok and tonumber(v) or nil
+    if n and n > 0 then return n end
+  end
+  -- Fallback: CSP's own manifest, e.g. SHADERS_PATCH_BUILD=4302.
+  if isFn('io.load') and isFn('ac.getFolder') and ac.FolderID and ac.FolderID.ExtRoot then
+    local ok, text = pcall(io.load, ac.getFolder(ac.FolderID.ExtRoot) .. '/config/data_manifest.ini')
+    if ok and type(text) == 'string' then
+      local n = tonumber(text:match('SHADERS_PATCH_BUILD%s*=%s*(%d+)'))
+      if n then return n end
+    end
   end
   return 0
 end
