@@ -21,7 +21,17 @@ Some CSP weaknesses are engine-level, and no extension can fix them: CPU draw-ca
 2. In Content Manager, go to Settings → Custom Shaders Patch → Graphics adjustments → **Scriptable filters**. Turn on **Active** and set the filter script to `clarity`.
 3. Settings show up under the filter in Content Manager. In-game, open the **Clarity** window from the apps/settings list to tweak live.
 
-CSP runs one scriptable filter at a time. If the slot is currently `pure` (Pure's LDR filter bridge), switching to Clarity turns off Pure's extra LDR filter effects. Pure's weather, sky and lighting are a WeatherFX script, so they keep working.
+## Using Clarity with Pure: nothing is lost
+
+CSP runs one scriptable filter at a time, and Pure normally uses that slot for its LDR filter bridge. When Pure (or Pure LCS) is your WeatherFX, Clarity hosts that bridge itself:
+
+- **Pure's bridge runs unmodified.** Clarity loads it from your Pure install at runtime, so every LDR effect Pure selects keeps working. That includes spice effects, the C13 / SimCoach / ExilitayRealism add-ons, calibration and curved screen. Nothing of Pure is copied into Clarity, and a Pure update is picked up automatically.
+- **Clarity's effects go on top.** Pure's finished image is captured into a canvas, then sharpened, debanded, AO'd and dithered.
+- **HDR mode turns itself off,** because Pure already does its own tonemapping and eye adaptation.
+- **Pure is never lost.** If capturing Pure's image fails on some CSP build, the self-test catches it, and from then on Pure draws straight to the screen as if it had the slot itself. Clarity's effects pause, but Pure's look is untouched. The same happens if Clarity's own code can't run.
+- **Unaffected:** Pure's weather, sky, clouds, lighting and apps (Pure Config, Pure Planner) are a separate WeatherFX script.
+
+To turn the hosting off, set `CLARITY_PURE / HOST = 0`.
 
 ## When a newer or older CSP is installed
 
@@ -84,6 +94,7 @@ core/main.lua       pipeline, settings, panel contents (hot-reloadable)
 lib/caps.lua        API + shader-template detection for the installed CSP
 lib/guard.lua       crash guard, per-build self-test, up/downgrade detection
 lib/updater.lua     fetches the release for the installed CSP (newer or older)
+lib/purehost.lua    runs Pure's LDR filter bridge inside Clarity
 shaders/*.fx        ao, lum (metering), adapt, bloom, final composite
 tools/make-update-manifest.ps1
 ```

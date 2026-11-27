@@ -1,2 +1,4 @@
 .backup/
 .update/
+# Written by Pure's bridge when it asks CSP to reload the filter
+reset_dummy.lua

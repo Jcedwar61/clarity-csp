@@ -348,21 +348,33 @@ local function drawPass(p, size)
   return ui.renderShader(p)
 end
 
-local function drawBypass(size)
+local function drawBypass(size, input)
+  bypassParams.textures.txInput = input or 'dynamic::screen'
   local ok = pcall(drawPass, bypassParams, size)
-  if not ok and C.drawImage then pcall(ui.drawImage, 'dynamic::screen', vec2(0, 0), size) end
+  if not ok and C.drawImage then pcall(ui.drawImage, input or 'dynamic::screen', vec2(0, 0), size) end
 end
 
 -- ---------------------------------------------------------------------------
 -- Per-frame orchestration
 -- ---------------------------------------------------------------------------
 
-local FEATURES = { 'core', 'sharpen', 'deband', 'ao', 'hdr', 'bloom' }
+local pure = env.pure
+local pureOn = pure ~= nil and pure.available == true
+
+-- 'pure' goes first: Pure's own output is tested before anything is layered on top of it.
+local FEATURES = { 'pure', 'core', 'sharpen', 'deband', 'ao', 'hdr', 'bloom' }
 local featureState = {}
 local warnedCore = false
 
 local function want(name, sim, triple)
+  if name == 'pure' then
+    if not pureOn then return false, pure and pure.status or 'not active' end
+    return true, nil
+  end
   if name == 'core' then return true, nil end
+  if pureOn and (name == 'hdr' or name == 'bloom') then
+    return false, 'off while hosting Pure (Pure does its own tonemapping)'
+  end
   if not C.feature[name] then return false, (C.reason and C.reason[name]) or 'not supported by this CSP' end
   if name == 'sharpen' then return cfg.sharpen, 'off' end
   if name == 'deband' then return cfg.deband, 'off' end
@@ -425,11 +437,33 @@ local function update(dt)
       warnedCore = true
       ac.warn('Clarity: core pass failed on this CSP build; passing image through untouched.')
     end
-    drawBypass(size)
+    if pureOn then pure.drawDirect(dt) else drawBypass(size) end
+    return
+  end
+
+  -- Pure capture failed on this CSP build: Pure draws itself, Clarity stays out of the way.
+  if pureOn and guard.isBroken('pure') then
+    pure.drawDirect(dt)
     return
   end
 
   local active = decide(sim, triple)
+
+  local input = 'dynamic::screen'
+  if pureOn then
+    if not active.pure then
+      pure.drawDirect(dt)
+      return
+    end
+    local okPure, captured = pcall(pure.render, dt, size)
+    if not okPure or not captured then
+      guard.markBroken('pure', captured)
+      pure.drawDirect(dt)
+      return
+    end
+    input = captured
+  end
+
   ensureCanvases(size, active.ao, active.hdr, active.bloom)
 
   if active.ao and cv.ao then runFeature('ao', runAO, sim, size) end
@@ -448,8 +482,16 @@ local function update(dt)
     CL_DITHER = (active.deband and cfg.dither > 0) or false,
   }
 
+  -- Until the final pass itself has passed its self-test, just copy the (possibly Pure) image.
+  if not active.core then
+    drawBypass(size, input)
+    guard.endFrame({ pure = pureOn })
+    return
+  end
+
   local p = finalParamsFor(defs)
   local t, v = p.textures, p.values
+  t.txInput = input
   t.txHdr = defs.CL_HDR and 'dynamic::hdr' or false
   t.txAdapt = defs.CL_HDR and currentAdapt() or false
   t.txBloom = defs.CL_BLOOM and cv.bloom or false
@@ -473,7 +515,7 @@ local function update(dt)
   local ok, result = pcall(drawPass, p, size)
   local executed = {}
   if not ok then
-    drawBypass(size)
+    drawBypass(size, input)
     if guard.pending() ~= '' then
       guard.markBroken(guard.pending(), result)
     else
@@ -482,9 +524,11 @@ local function update(dt)
       if coreErrors >= 30 then guard.markBroken('core', result) end
     end
   elseif result == false then
-    drawBypass(size) -- shader still compiling in the background
+    drawBypass(size, input) -- shader still compiling in the background
+    executed.pure = pureOn
   else
     coreErrors = 0
+    executed.pure = pureOn
     executed.core = true
     executed.sharpen = defs.CL_SHARPEN
     executed.deband = defs.CL_DEBAND
@@ -535,6 +579,10 @@ if C.feature.panel then
     text('CSP ' .. C.buildName .. ' (build ' .. tostring(C.build) .. '), drawing via '
       .. (useFullscreen and 'render.fullscreenPass' or 'ui.renderShader'))
     if env.cspChange then text(env.cspChange) end
+    if pure then
+      text('Pure: ' .. tostring(pure.status)
+        .. (pureOn and guard.isBroken('pure') and ' (capture failed on this CSP, so Pure draws directly and Clarity effects are paused)' or ''))
+    end
     if guard.cspChanged then text('CSP or Clarity changed since last run: all effects are being re-tested automatically.') end
     for name, why in pairs(C.reason or {}) do text('  ' .. name .. ': ' .. why) end
     if guard.lastCrash then text('Last run crashed while testing "' .. guard.lastCrash .. '"; it has been disabled for this CSP build.') end

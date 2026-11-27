@@ -43,6 +43,15 @@ end
 local caps = loadLib('lib/caps')
 local guard = loadLib('lib/guard')
 local updater = loadLib('lib/updater')
+local okPure, purehost = pcall(loadLib, 'lib/purehost')
+if not okPure then
+  purehost = {
+    available = false,
+    status = 'Pure host module missing: ' .. tostring(purehost),
+    init = function () end,
+    drawDirect = function () return false end,
+  }
+end
 
 local C = caps.probe()
 
@@ -52,8 +61,20 @@ if not C.canDrawFinal then
   return
 end
 
--- Prefer the direct path (no IMGUI overhead) when this build offers it.
-local useFullscreen = C.fullscreenPass and C.directPass
+-- Host Pure's LDR filter bridge when Pure is the active WeatherFX, so nothing of Pure is lost.
+local function readPureSetting()
+  if not C.scriptSettings then return true end
+  local ok, ini = pcall(ac.INIConfig.scriptSettings)
+  if not ok or not ini then return true end
+  local okS, m = pcall(ini.mapSection, ini, 'CLARITY_PURE', { HOST = true })
+  if okS and m and m.HOST ~= nil then return m.HOST ~= false end
+  return true
+end
+purehost.init(C, readPureSetting())
+
+-- Prefer the direct path (no IMGUI overhead) when this build offers it. When hosting Pure,
+-- use the same IMGUI path as Pure's own bridge so it can always draw directly as a fallback.
+local useFullscreen = C.fullscreenPass and C.directPass and not purehost.available
 if not useFullscreen and not C.uiRenderShader then useFullscreen = C.fullscreenPass end
 
 -- Adapt to the installed CSP's shader templates before anything compiles.
@@ -86,6 +107,7 @@ local env = {
   updater = updater,
   C = C,
   useFullscreen = useFullscreen,
+  pure = purehost,
 }
 
 if guard.cspDirection == 'upgrade' or guard.cspDirection == 'downgrade' then
@@ -213,8 +235,12 @@ function script.update(dt)
     local ok, err = pcall(impl.update, dt)
     if not ok then
       ac.warn('Clarity: frame error: ' .. tostring(err))
-      if type(impl.bypass) == 'function' then pcall(impl.bypass, ui.windowSize()) else passthrough() end
+      if purehost.available then purehost.drawDirect(dt)
+      elseif type(impl.bypass) == 'function' then pcall(impl.bypass, ui.windowSize())
+      else passthrough() end
     end
+  elseif purehost.available then
+    purehost.drawDirect(dt) -- Clarity can't run: Pure still gets the screen, nothing lost
   else
     passthrough()
   end
