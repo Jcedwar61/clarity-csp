@@ -41,6 +41,7 @@ local function loadLib(name)
 end
 
 local caps = loadLib('lib/caps')
+local storeLib = loadLib('lib/store')
 local guard = loadLib('lib/guard')
 local updater = loadLib('lib/updater')
 local okPure, purehost = pcall(loadLib, 'lib/purehost')
@@ -87,18 +88,15 @@ if useFullscreen and C.directPass then pcall(ac.setDirectPass, true) end
 -- ---------------------------------------------------------------------------
 
 local function clarityVersion()
-  if caps.isFn('ac.INIConfig.load') then
-    local ok, ini = pcall(ac.INIConfig.load, DIR .. '/manifest.ini')
-    if ok and ini then return tostring(ini:get('ABOUT', 'VERSION', '0')) end
-  end
-  return '0'
+  local v = updater.readVersion(DIR)
+  return v
 end
 
 local function guardKey()
   return tostring(C.build) .. ':' .. tostring(C.tplHash) .. ':' .. clarityVersion()
 end
 
-guard.init(C, guardKey(), C.build, C.buildName)
+guard.init(C, guardKey(), C.build, C.buildName, storeLib)
 
 local env = {
   dir = DIR,
@@ -108,6 +106,7 @@ local env = {
   C = C,
   useFullscreen = useFullscreen,
   pure = purehost,
+  store = storeLib,
 }
 
 if guard.cspDirection == 'upgrade' or guard.cspDirection == 'downgrade' then
@@ -167,7 +166,7 @@ local reloadReason
 
 updater.init(C, DIR, readUpdateSettings(), C.build, function (reason)
   reloadReason = reason or 'Updated'
-end)
+end, storeLib)
 
 local function hotReload()
   if C.templateBad then

@@ -95,6 +95,14 @@ lib/caps.lua        API + shader-template detection for the installed CSP
 lib/guard.lua       crash guard, per-build self-test, up/downgrade detection
 lib/updater.lua     fetches the release for the installed CSP (newer or older)
 lib/purehost.lua    runs Pure's LDR filter bridge inside Clarity
+lib/store.lua       persistent state, kept outside every folder CSP watches
+```
+
+Clarity's own state (self-test verdicts, updater bookkeeping, live panel settings, and the backups of files an update replaced) lives in `Documents/Assetto Corsa/cfg/extension/state/clarity/`.
+
+CSP restarts a PP filter whenever any file in its folder or its settings folder changes. So Clarity never writes there, except for the single step where an update's files are put in place.
+
+```
 shaders/*.fx        ao, lum (metering), adapt, bloom, final composite
 tools/make-update-manifest.ps1
 ```

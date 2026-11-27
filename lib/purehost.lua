@@ -60,7 +60,8 @@ function purehost.init(capsTable, enabled)
     return purehost
   end
 
-  local bridge = ac.getFolder(ac.FolderID.ExtRoot) .. '/lua/pp-filters/pure/filter.lua'
+  local bridgeDir = ac.getFolder(ac.FolderID.ExtRoot) .. '/lua/pp-filters/pure'
+  local bridge = bridgeDir .. '/filter.lua'
   if not (C.ioExists and io.fileExists(bridge)) then
     purehost.status = 'Pure LDR bridge not found at extension/lua/pp-filters/pure'
     return purehost
@@ -80,6 +81,14 @@ function purehost.init(capsTable, enabled)
   if type(pureScript.update) ~= 'function' then
     purehost.status = 'Pure LDR bridge has no update function (unsupported Pure version)'
     return purehost
+  end
+
+  -- Pure's bridge resets itself by writing a dummy file into "its own" folder, which it finds
+  -- via ac.dirname() - that would be Clarity's folder here, and any write there makes CSP
+  -- reload Clarity. Point it back at Pure's folder. (Pure re-sends its filter selection
+  -- through its connection, so no reload is needed for that.)
+  if rawget(_G, '__pure__luafilter_path') ~= nil then
+    _G.__pure__luafilter_path = bridgeDir:gsub('/', '\\')
   end
 
   purehost.available = true

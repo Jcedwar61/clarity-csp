@@ -97,10 +97,12 @@ local iniCfg = readIni()
 local cfg = copyTable(iniCfg)
 
 local live
-if C.storage then
+if env.store then
+  -- File-backed store outside the folders CSP watches (ac.storage might be saved next to the
+  -- filter's settings file, and any change there makes CSP reload the filter).
   local layout = { useLive = false }
   for k in pairs(LIVE_KEYS) do layout[k] = iniCfg[k] end
-  local ok, s = pcall(ac.storage, layout, 'clarity.live.')
+  local ok, s = pcall(env.store.open, 'live', layout)
   if ok and s then live = s end
 end
 if live and live.useLive then

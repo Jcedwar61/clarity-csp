@@ -94,14 +94,24 @@ local function safe(fn)
   end
 end
 
+local stateRoot -- outside every folder CSP watches (see lib/store.lua)
+
+---Reads `KEY = value` from manifest text with plain patterns (no INI parser quirks).
+local function manifestValue(text, key)
+  local v = ('\n' .. text):match('\n%s*' .. key .. '%s*=%s*([^\r\n;]*)')
+  return v and v:match('^%s*(.-)%s*$') or nil
+end
+
+function updater.readVersion(folder)
+  local ok, text = pcall(io.load, join(folder, 'manifest.ini'))
+  if not ok or type(text) ~= 'string' then return '0', 0, 0 end
+  return manifestValue(text, 'VERSION') or '0',
+    tonumber(manifestValue(text, 'MIN_CSP_BUILD') or '0') or 0,
+    tonumber(manifestValue(text, 'MAX_CSP_BUILD') or '0') or 0
+end
+
 local function readLocalManifest()
-  updater.localVersion, localMin, localMax = '0', 0, 0
-  if not caps.isFn('ac.INIConfig.load') then return end
-  local ok, ini = pcall(ac.INIConfig.load, join(dir, 'manifest.ini'))
-  if not ok or not ini then return end
-  updater.localVersion = tostring(ini:get('ABOUT', 'VERSION', '0'))
-  localMin = tonumber(ini:get('COMPAT', 'MIN_CSP_BUILD', 0)) or 0
-  localMax = tonumber(ini:get('COMPAT', 'MAX_CSP_BUILD', 0)) or 0
+  updater.localVersion, localMin, localMax = updater.readVersion(dir)
   -- A release installed by the updater records its real CSP range here.
   if store and store.installedVersion == updater.localVersion then
     localMin, localMax = store.installedMin, store.installedMax
@@ -110,23 +120,30 @@ end
 
 ---@param settings {updateUrl: string, updateOnCspChange: boolean, updateIntervalHours: number}
 ---@param installedCallback fun(reason: string) @Called after files were replaced, to hot-reload.
-function updater.init(capsTable, scriptDir, settings, build, installedCallback)
+---@param storeLib table @lib/store.lua
+function updater.init(capsTable, scriptDir, settings, build, installedCallback, storeLib)
   caps, dir, cfg, buildCode, onInstalled = capsTable, scriptDir, settings, build, installedCallback
-  if caps.storage then
-    local ok, s = pcall(ac.storage, {
+  local persistent = false
+  if storeLib then
+    local ok, s, p = pcall(storeLib.open, 'updater', {
       lastCheck = 0, lastBuild = 0, lastResult = '', backupVersion = '',
       installedVersion = '', installedMin = 0, installedMax = 0,
-    }, 'clarity.update.')
-    if ok then store = s end
+    })
+    if ok and s then store, persistent = s, p end
+    stateRoot = storeLib.root()
   end
   store = store or { lastCheck = 0, lastBuild = 0, lastResult = '', backupVersion = '',
     installedVersion = '', installedMin = 0, installedMax = 0 }
+  -- Without persistent state a reload could re-trigger a check forever: refuse to run.
+  updater.safe = persistent and stateRoot ~= nil
 
   readLocalManifest()
   updater.cspChanged = store.lastBuild ~= 0 and store.lastBuild ~= build
 
   if not caps.feature.updater then
     updater.status = 'Unavailable on this CSP build (needs web + IO APIs)'
+  elseif not updater.safe then
+    updater.status = 'Unavailable: cannot keep updater state outside the filter folder'
   elseif not cfg.updateUrl or cfg.updateUrl == '' then
     updater.status = 'Not configured: set an update URL to receive releases for other CSP versions'
   elseif not cfg.updateUrl:lower():find('^https://') then
@@ -137,7 +154,7 @@ function updater.init(capsTable, scriptDir, settings, build, installedCallback)
 end
 
 function updater.enabled()
-  return caps ~= nil and caps.feature.updater == true and type(cfg.updateUrl) == 'string'
+  return caps ~= nil and caps.feature.updater == true and updater.safe == true and type(cfg.updateUrl) == 'string'
     and cfg.updateUrl:lower():find('^https://') ~= nil
 end
 
@@ -146,12 +163,17 @@ function updater.localCompatible()
   return inRange(buildCode, localMin, localMax)
 end
 
+local MIN_SECONDS_BETWEEN_CHECKS = 600
+
 function updater.isDue()
   if not updater.enabled() or updater.busy then return false end
+  local sinceLast = os.time() - (store.lastCheck or 0)
   if store.lastBuild ~= buildCode and (cfg.updateOnCspChange ~= false or not updater.localCompatible()) then
+    -- A CSP change is checked once, right away (lastBuild is recorded when the check starts).
     return true
   end
-  return os.time() - (store.lastCheck or 0) > (cfg.updateIntervalHours or 24) * 3600
+  if sinceLast < MIN_SECONDS_BETWEEN_CHECKS then return false end
+  return sinceLast > (cfg.updateIntervalHours or 24) * 3600
 end
 
 function finish(msg)
@@ -194,32 +216,38 @@ local function install(release, why)
     if #f.sha ~= 64 then return finish('Rejected: missing SHA-256 for ' .. f.rel) end
   end
 
+  -- Downloads are verified and kept in memory (files are small). Nothing is written inside
+  -- the filter folder until every file is ready, because CSP reloads the filter on any change
+  -- there. Then all files are written in one synchronous step, so a reload can't land mid-way.
   local staged = {}
   local index = 0
   local function nextFile()
     index = index + 1
     local f = release.files[index]
     if not f then
-      -- Everything downloaded and verified: clear the previous backup, back up, move into place.
       local fromVersion = updater.localVersion
-      for _, s in ipairs(staged) do
-        local dest = join(dir, s.rel)
-        local backup = join(dir, '.backup/' .. s.rel)
-        if io.fileExists(dest) then
-          io.createFileDir(backup)
-          io.move(dest, backup, true)
-        end
-        io.createFileDir(dest)
-        if not io.move(s.tmp, dest, true) then
-          return finish('Install failed moving ' .. s.rel .. '; use Roll back')
-        end
-      end
+      local backupRoot = join(stateRoot, 'backup')
+      -- Record the outcome first: the reload CSP triggers after the writes must find it.
       store.backupVersion = fromVersion
       store.installedVersion = release.version
       store.installedMin, store.installedMax = release.minB, release.maxB
+      store.lastResult = why .. ': ' .. fromVersion .. ' -> ' .. release.version .. ' (CSP build ' .. tostring(buildCode) .. ')'
+      for _, s in ipairs(staged) do
+        local dest = join(dir, s.rel)
+        local old = io.load(dest)
+        if old then
+          local backup = join(backupRoot, s.rel)
+          io.createFileDir(backup)
+          io.save(backup, old)
+        end
+        io.createFileDir(dest)
+        if not io.save(dest, s.data) then
+          return finish('Install failed writing ' .. s.rel .. '; use Roll back')
+        end
+      end
       readLocalManifest()
       updater.localVersion = release.version
-      finish(why .. ': ' .. fromVersion .. ' -> ' .. release.version .. ' (CSP build ' .. tostring(buildCode) .. ')')
+      finish(store.lastResult)
       if onInstalled then onInstalled(why) end
       return
     end
@@ -231,12 +259,7 @@ local function install(release, why)
       if sha256Hex(response.body) ~= f.sha then
         return finish('Hash mismatch for ' .. f.rel .. ', update aborted (nothing changed)')
       end
-      local tmp = join(dir, '.update/' .. f.rel)
-      io.createFileDir(tmp)
-      if not io.save(tmp, response.body) then
-        return finish('Could not stage ' .. f.rel)
-      end
-      staged[#staged + 1] = { rel = f.rel, tmp = tmp }
+      staged[#staged + 1] = { rel = f.rel, data = response.body }
       nextFile()
     end))
   end
@@ -246,6 +269,10 @@ end
 function updater.check(force)
   if not updater.enabled() or updater.busy then return end
   if not force and not updater.isDue() then return end
+  -- Record the attempt before anything else: if the script gets reloaded while the request
+  -- is in flight, the next instance sees a check already happened and doesn't start another.
+  store.lastCheck = os.time()
+  store.lastBuild = buildCode
   updater.busy = true
   updater.status = 'Checking for a release for CSP build ' .. tostring(buildCode) .. '...'
   web.get(cfg.updateUrl, safe(function (err, response)
@@ -276,16 +303,17 @@ function updater.check(force)
   end))
 end
 
----Restores files saved in `.backup/` by the last update.
+---Restores the files the last update replaced (kept in Clarity's state folder, not the filter folder).
 ---@param silent boolean? @Don't trigger a hot reload (used when the loader rolls back by itself).
 function updater.rollback(silent)
-  if not caps.feature.updater or not caps.isFn('io.scanDir') then return false end
-  local root = join(dir, '.backup')
+  if not caps.feature.updater or not caps.isFn('io.scanDir') or not stateRoot then return false end
+  local root = join(stateRoot, 'backup')
   if not io.dirExists(root) then
     updater.status = 'Nothing to roll back'
     return false
   end
-  local restored = 0
+  -- Collect first, then write everything in one synchronous step (CSP reloads on changes).
+  local files = {}
   local function walk(rel)
     local abs = rel == '' and root or join(root, rel)
     io.scanDir(abs, '*', function (name, attrs)
@@ -293,13 +321,20 @@ function updater.rollback(silent)
       if attrs and attrs.isDirectory then
         walk(childRel)
       elseif safeRelPath(childRel) then
-        local dest = join(dir, childRel)
-        io.createFileDir(dest)
-        if io.move(join(root, childRel), dest, true) then restored = restored + 1 end
+        local data = io.load(join(root, childRel))
+        if data then files[#files + 1] = { rel = childRel, data = data } end
       end
     end)
   end
   walk('')
+  store.installedVersion = ''
+  local restored = 0
+  for _, f in ipairs(files) do
+    local dest = join(dir, f.rel)
+    io.createFileDir(dest)
+    if io.save(dest, f.data) then restored = restored + 1 end
+    if type(io.deleteFile) == 'function' then pcall(io.deleteFile, join(root, f.rel)) end
+  end
   store.installedVersion = ''
   readLocalManifest()
   updater.status = 'Rolled back ' .. restored .. ' file(s) to ' .. tostring(store.backupVersion)

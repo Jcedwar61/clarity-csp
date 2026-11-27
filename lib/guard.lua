@@ -51,18 +51,22 @@ end
 local memoryStore = { build = 0, buildName = '', key = '', pending = '', broken = '', verified = '' }
 
 ---@param key string @Identity of what's being tested: CSP build, template fingerprint, Clarity version.
-function guard.init(caps, key, build, buildName)
+---@param storeLib table @lib/store.lua (file-backed, survives reloads and crashes).
+function guard.init(caps, key, build, buildName, storeLib)
   buildCode = build
-  if caps.storage then
-    local ok, s = pcall(ac.storage, {
+  if storeLib then
+    local ok, s, persistent = pcall(storeLib.open, 'guard', {
       build = 0,
       buildName = '',
       key = '',
       pending = '',
       broken = '',
       verified = '',
-    }, 'clarity.guard.')
-    if ok and s then store = s end
+    })
+    if ok and s then
+      store = s
+      guard.persistent = persistent
+    end
   end
   store = store or memoryStore
 
