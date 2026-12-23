@@ -53,6 +53,26 @@ local DEFAULTS = {
   updateUrl = '', updateOnCspChange = true, updateIntervalHours = 24,
 }
 
+-- Allowed range of every numeric setting: used by the panel sliders, and to keep a hand-edited
+-- or outdated settings file from feeding the shaders values they can't handle.
+local RANGES = {
+  sharpenStrength = { 0, 1 },
+  debandThreshold = { 0.002, 0.04 }, debandRange = { 4, 32 }, dither = { 0, 2 },
+  aoStrength = { 0, 1 }, aoRadius = { 0.1, 2 }, aoIntensity = { 0.5, 4 }, aoBias = { 0, 0.4 }, aoMaxDistance = { 20, 500 },
+  hdrExposure = { -3, 3 }, hdrKey = { 0.05, 0.5 }, hdrExpMin = { 0.001, 1 }, hdrExpMax = { 1, 64 },
+  hdrAdaptUp = { 0.2, 10 }, hdrAdaptDown = { 0.1, 10 }, hdrContrast = { 0.7, 1.6 }, hdrSaturation = { 0, 2 },
+  bloomStrength = { 0, 0.3 }, bloomThreshold = { 0, 4 },
+}
+
+local function sanitize(c)
+  for k, r in pairs(RANGES) do
+    local v = tonumber(c[k])
+    if not v or v ~= v then v = DEFAULTS[k] end
+    c[k] = math.max(r[1], math.min(r[2], v))
+  end
+  return c
+end
+
 local LIVE_KEYS = {}
 for k in pairs(DEFAULTS) do
   if not k:find('^update') then LIVE_KEYS[k] = true end
@@ -93,34 +113,81 @@ local function readIni()
   return c
 end
 
-local iniCfg = readIni()
+local iniCfg = sanitize(readIni())
+
+-- Fingerprint of the Content Manager settings, to notice when they were edited there.
+local function stampOf(c)
+  local keys = {}
+  for k in pairs(LIVE_KEYS) do keys[#keys + 1] = k end
+  table.sort(keys)
+  local h = 5381
+  for _, k in ipairs(keys) do
+    local s = k .. '=' .. tostring(c[k]) .. ';'
+    for i = 1, #s do h = (h * 33 + s:byte(i)) % 2147483647 end
+  end
+  return h
+end
+local iniStamp = stampOf(iniCfg)
+local cmChanged = false -- Content Manager settings were edited after the panel's: they win
 local cfg = copyTable(iniCfg)
 
 local live
 if env.store then
   -- File-backed store outside the folders CSP watches (ac.storage might be saved next to the
   -- filter's settings file, and any change there makes CSP reload the filter).
-  local layout = { useLive = false }
+  local layout = { useLive = false, iniStamp = 0 }
   for k in pairs(LIVE_KEYS) do layout[k] = iniCfg[k] end
   local ok, s = pcall(env.store.open, 'live', layout)
   if ok and s then live = s end
 end
 if live and live.useLive then
+  -- Settings changed in Content Manager after the last change in the panel replace the panel's:
+  -- otherwise editing them there would silently do nothing.
+  if live.iniStamp == 0 then
+    live.iniStamp = iniStamp
+  elseif live.iniStamp ~= iniStamp then
+    live.useLive = false
+    cmChanged = true
+  end
+end
+if live and live.useLive then
   for k in pairs(LIVE_KEYS) do
     if live[k] ~= nil then cfg[k] = live[k] end
   end
+  sanitize(cfg)
 end
 
+local sessionLive = false -- panel settings are in use (also when they can't be saved)
 local function markLive()
+  sessionLive = true
   if not live then return end
   live.useLive = true
+  live.iniStamp = iniStamp
   for k in pairs(LIVE_KEYS) do live[k] = cfg[k] end
 end
 
+-- A slider being dragged changes every frame: save once it has been still for a moment.
+local liveDirtyAt
+local function touchLive() liveDirtyAt = os.clock() end
+local function flushLive(now)
+  if liveDirtyAt and (now or os.clock() - liveDirtyAt > 0.3) then
+    liveDirtyAt = nil
+    markLive()
+  end
+end
+
 local function useIniSettings()
+  liveDirtyAt, cmChanged, sessionLive = nil, false, false
   if live then live.useLive = false end
   cfg = copyTable(iniCfg)
 end
+
+local function useDefaults()
+  for k in pairs(LIVE_KEYS) do cfg[k] = DEFAULTS[k] end
+  markLive()
+end
+
+local compare = false -- before/after split view; a panel toggle, never saved
 
 -- ---------------------------------------------------------------------------
 -- Canvases
@@ -142,6 +209,19 @@ local res = { w = 0, h = 0 }
 local cv = {} -- ao, lum, adaptA, adaptB, bloom
 local ready = { ao = false, lum = false, adapt = 0, bloom = false }
 local adaptIndex = 0
+
+local idleFrames = { ao = 0, bloom = 0, hdr = 0 }
+local KEEP_FRAMES = 120
+
+---True once a canvas has gone unused for KEEP_FRAMES frames in a row.
+local function unused(name, wanted, canvas)
+  if wanted or not canvas then
+    idleFrames[name] = 0
+    return false
+  end
+  idleFrames[name] = idleFrames[name] + 1
+  return idleFrames[name] > KEEP_FRAMES
+end
 
 local function ensureCanvases(size, wantAO, wantHDR, wantBloom)
   local w, h = math.max(1, math.floor(size.x)), math.max(1, math.floor(size.y))
@@ -166,10 +246,11 @@ local function ensureCanvases(size, wantAO, wantHDR, wantBloom)
     cv.bloom = newCanvas(half, 6, FMT_RGBA16F)
     ready.bloom = false
   end
-  -- Free memory for features that got switched off.
-  if not wantAO and cv.ao then disposeCanvas(cv.ao); cv.ao = nil; ready.ao = false end
-  if not wantBloom and cv.bloom then disposeCanvas(cv.bloom); cv.bloom = nil; ready.bloom = false end
-  if not wantHDR and cv.lum then
+  -- Free memory for features that got switched off, after a moment: the final pass keeps using
+  -- them while the shader for the new combination of effects compiles (see lastGood).
+  if unused('ao', wantAO, cv.ao) then disposeCanvas(cv.ao); cv.ao = nil; ready.ao = false end
+  if unused('bloom', wantBloom, cv.bloom) then disposeCanvas(cv.bloom); cv.bloom = nil; ready.bloom = false end
+  if unused('hdr', wantHDR, cv.lum) then
     disposeCanvas(cv.lum); disposeCanvas(cv.adaptA); disposeCanvas(cv.adaptB)
     cv.lum, cv.adaptA, cv.adaptB = nil, nil, nil
     ready.lum, ready.adapt = false, 0
@@ -277,8 +358,13 @@ end
 
 -- Detects a build where `dynamic::hdr` exists as a name but delivers no data (would give a black screen).
 local hdrProbe = { lastCheck = 0, emptyHits = 0, busy = false }
-local function checkHdrSignal()
+local function checkHdrSignal(sim)
   if not FMT_R32F or hdrProbe.busy or ready.adapt < 10 then return end
+  -- Loading screens, menus and fades are black too: only judge the picture while driving.
+  if sim.isPaused or sim.isInMainMenu or sim.isReplayActive then
+    hdrProbe.emptyHits = 0
+    return
+  end
   local now = os.clock()
   if now - hdrProbe.lastCheck < 2 then return end
   hdrProbe.lastCheck = now
@@ -291,9 +377,9 @@ local function checkHdrSignal()
     local ok, value = pcall(data.floatValue, data, 0, 0)
     pcall(data.dispose, data)
     if not ok or type(value) ~= 'number' then return end
-    if value <= -9.15 then
+    if value <= -9.19 then -- every pixel at the floor of lum.fx, log(1e-4): no data at all
       hdrProbe.emptyHits = hdrProbe.emptyHits + 1
-      if hdrProbe.emptyHits >= 3 then
+      if hdrProbe.emptyHits >= 5 then -- 10 s without a single lit pixel
         guard.markBroken('hdr', 'dynamic::hdr returned an empty image on this build')
       end
     else
@@ -316,7 +402,7 @@ local function finalParamsFor(defs)
     defines = defs,
     textures = { txInput = 'dynamic::screen', txHdr = false, txAdapt = false, txBloom = false, txAO = false },
     values = {
-      gTexel = vec2(0, 0), gAOTexel = vec2(0, 0), gFrame = 0,
+      gTexel = vec2(0, 0), gAOTexel = vec2(0, 0), gFrame = 0, gSplit = 0,
       gSharpen = 0.45, gDebandThreshold = 0.012, gDebandRange = 14, gDither = 1, gAOStrength = 0.6,
       gKey = 0.18, gExposureMin = 0.03, gExposureMax = 8, gExposureMul = 1,
       gContrast = 1.1, gSaturation = 1.1, gBloomStrength = 0.06,
@@ -332,11 +418,49 @@ local function finalParamsFor(defs)
   return p
 end
 
+local lastGood -- the final-pass variant that drew last
+
+---Points a final-pass variant at the current canvases and settings.
+---Returns false if it needs a canvas that is gone or not filled yet.
+local function fillFinal(p, input, size)
+  local d = p.defines
+  if (d.CL_HDR and guard.isBroken('hdr')) or (d.CL_BLOOM and guard.isBroken('bloom'))
+    or (d.CL_AO and guard.isBroken('ao')) or (d.CL_SHARPEN and guard.isBroken('sharpen'))
+    or (d.CL_DEBAND and guard.isBroken('deband')) then return false end
+  if d.CL_HDR and not (cv.adaptA and cv.adaptB and ready.adapt >= 2) then return false end
+  if d.CL_BLOOM and not (cv.bloom and ready.bloom) then return false end
+  if d.CL_AO and not (cv.ao and ready.ao) then return false end
+  local t, v = p.textures, p.values
+  t.txInput = input
+  t.txHdr = d.CL_HDR and 'dynamic::hdr' or false
+  t.txAdapt = d.CL_HDR and currentAdapt() or false
+  t.txBloom = d.CL_BLOOM and cv.bloom or false
+  t.txAO = d.CL_AO and cv.ao or false
+  v.gTexel = vec2(1 / math.max(1, size.x), 1 / math.max(1, size.y))
+  v.gAOTexel = vec2(2 / math.max(1, size.x), 2 / math.max(1, size.y))
+  v.gFrame = frame % 1024
+  v.gSplit = compare and 0.5 or 0
+  v.gSharpen = cfg.sharpenStrength
+  v.gDebandThreshold = math.max(0.001, cfg.debandThreshold)
+  v.gDebandRange = cfg.debandRange
+  v.gDither = cfg.dither
+  v.gAOStrength = cfg.aoStrength
+  v.gKey = cfg.hdrKey
+  v.gExposureMin = cfg.hdrExpMin
+  v.gExposureMax = cfg.hdrExpMax
+  v.gExposureMul = 2 ^ cfg.hdrExposure
+  v.gContrast = cfg.hdrContrast
+  v.gSaturation = cfg.hdrSaturation
+  v.gBloomStrength = cfg.bloomStrength
+  return true
+end
+
+-- Alpha is forced to 1: Pure's own pass-through writes 0 into the capture this may copy.
 local bypassParams = {
   blendMode = BLEND_OPAQUE,
   depthMode = DEPTH_OFF,
   textures = { txInput = 'dynamic::screen' },
-  shader = 'float4 main(PS_IN pin) { return txInput.SampleLevel(samLinearClamp, pin.Tex, 0); }',
+  shader = 'float4 main(PS_IN pin) { return float4(txInput.SampleLevel(samLinearClamp, pin.Tex, 0).rgb, 1); }',
 }
 if not useFullscreen then
   bypassParams.p1 = vec2(0, 0)
@@ -390,6 +514,7 @@ local function want(name, sim, triple)
   if name == 'hdr' then return cfg.hdr, 'off' end
   if name == 'bloom' then
     if not cfg.hdr then return false, 'needs HDR mode' end
+    if not C.feature.hdr or guard.isBroken('hdr') then return false, 'needs HDR, which is not running' end
     return cfg.bloom, 'off'
   end
   return false, 'unknown'
@@ -426,6 +551,7 @@ local coreErrors = 0
 
 local function update(dt)
   frame = frame + 1
+  flushLive()
   local sim = ac.getSim()
   local size = ui.windowSize()
   local triple = false
@@ -470,7 +596,7 @@ local function update(dt)
 
   if active.ao and cv.ao then runFeature('ao', runAO, sim, size) end
   if active.hdr and cv.lum and cv.adaptA and cv.adaptB then
-    if runFeature('hdr', runHDR, dt) then checkHdrSignal() end
+    if runFeature('hdr', runHDR, dt) then checkHdrSignal(sim) end
   end
   if active.bloom and cv.bloom and ready.adapt >= 2 then runFeature('bloom', runBloom, size) end
 
@@ -492,29 +618,19 @@ local function update(dt)
   end
 
   local p = finalParamsFor(defs)
-  local t, v = p.textures, p.values
-  t.txInput = input
-  t.txHdr = defs.CL_HDR and 'dynamic::hdr' or false
-  t.txAdapt = defs.CL_HDR and currentAdapt() or false
-  t.txBloom = defs.CL_BLOOM and cv.bloom or false
-  t.txAO = defs.CL_AO and cv.ao or false
-  v.gTexel = vec2(1 / math.max(1, size.x), 1 / math.max(1, size.y))
-  v.gAOTexel = vec2(2 / math.max(1, size.x), 2 / math.max(1, size.y))
-  v.gFrame = frame % 1024
-  v.gSharpen = cfg.sharpenStrength
-  v.gDebandThreshold = math.max(0.001, cfg.debandThreshold)
-  v.gDebandRange = cfg.debandRange
-  v.gDither = cfg.dither
-  v.gAOStrength = cfg.aoStrength
-  v.gKey = cfg.hdrKey
-  v.gExposureMin = cfg.hdrExpMin
-  v.gExposureMax = cfg.hdrExpMax
-  v.gExposureMul = 2 ^ cfg.hdrExposure
-  v.gContrast = cfg.hdrContrast
-  v.gSaturation = cfg.hdrSaturation
-  v.gBloomStrength = cfg.bloomStrength
-
+  fillFinal(p, input, size)
+  local drawn = p
   local ok, result = pcall(drawPass, p, size)
+  if ok and result == false and lastGood and lastGood ~= p and fillFinal(lastGood, input, size) then
+    -- The shader for this combination of effects is still compiling: keep the previous look
+    -- meanwhile, instead of flashing the unprocessed image.
+    drawn = lastGood
+    ok, result = pcall(drawPass, lastGood, size)
+    if not ok then
+      lastGood, ok, result = nil, true, false
+    end
+  end
+
   local executed = {}
   if not ok then
     drawBypass(size, input)
@@ -530,13 +646,15 @@ local function update(dt)
     executed.pure = pureOn
   else
     coreErrors = 0
+    lastGood = drawn
+    local d = drawn.defines
     executed.pure = pureOn
     executed.core = true
-    executed.sharpen = defs.CL_SHARPEN
-    executed.deband = defs.CL_DEBAND
-    executed.ao = defs.CL_AO
-    executed.hdr = defs.CL_HDR
-    executed.bloom = defs.CL_BLOOM
+    executed.sharpen = d.CL_SHARPEN
+    executed.deband = d.CL_DEBAND
+    executed.ao = d.CL_AO
+    executed.hdr = d.CL_HDR
+    executed.bloom = d.CL_BLOOM
   end
 
   guard.endFrame(executed)
@@ -549,23 +667,38 @@ end
 local panel
 
 if C.feature.panel then
-  local function check(label, key)
+  local canTip = type(ui.itemHovered) == 'function' and type(ui.setTooltip) == 'function'
+
+  local function tip(s)
+    if s and canTip and ui.itemHovered() then ui.setTooltip(s) end
+  end
+
+  local function check(label, key, help)
     if ui.checkbox(label, cfg[key]) then
       cfg[key] = not cfg[key]
-      markLive()
+      touchLive()
     end
+    tip(help)
   end
 
-  local function slider(key, label, min, max, fmt)
-    local value, changed = ui.slider('##' .. key, cfg[key], min, max, label .. ': ' .. fmt)
+  local function slider(key, label, fmt, help)
+    local r = RANGES[key]
+    local value, changed = ui.slider('##' .. key, cfg[key], r[1], r[2], label .. ': ' .. fmt)
     if changed then
-      cfg[key] = value
-      markLive()
+      cfg[key] = math.max(r[1], math.min(r[2], value)) -- Ctrl+click lets any number be typed
+      touchLive()
     end
+    tip(help and (help .. '\nCtrl+click to type a value.') or 'Ctrl+click to type a value.')
   end
 
-  local function button(label)
-    return type(ui.button) == 'function' and ui.button(label)
+  local function button(label, help)
+    local pressed = type(ui.button) == 'function' and ui.button(label)
+    tip(help)
+    return pressed
+  end
+
+  local function sameLine()
+    if type(ui.sameLine) == 'function' then ui.sameLine(0, 8) end
   end
 
   local function text(s)
@@ -577,6 +710,7 @@ if C.feature.panel then
   end
 
   panel = function ()
+    flushLive()
     header('Status')
     text('CSP ' .. C.buildName .. ' (build ' .. tostring(C.build) .. '), drawing via '
       .. (useFullscreen and 'render.fullscreenPass' or 'ui.renderShader'))
@@ -587,52 +721,90 @@ if C.feature.panel then
     end
     if guard.cspChanged then text('CSP or Clarity changed since last run: all effects are being re-tested automatically.') end
     for name, why in pairs(C.reason or {}) do text('  ' .. name .. ': ' .. why) end
-    if guard.lastCrash then text('Last run crashed while testing "' .. guard.lastCrash .. '"; it has been disabled for this CSP build.') end
+    if guard.lastCrash then text('"' .. guard.lastCrash .. '" stopped the filter twice in a row while being tested; it has been disabled for this CSP build.') end
+    if guard.lastInterrupted then text('The last run ended while "' .. guard.lastInterrupted .. '" was being tested; testing it once more.') end
     for _, name in ipairs(FEATURES) do
       text('  ' .. name .. ': ' .. tostring(featureState[name] or '...'))
     end
-    text(live and live.useLive and 'Using live settings from this panel.' or 'Using Content Manager settings.')
-    if button('Use Content Manager settings') then useIniSettings() end
-    if button('Re-test all effects') then guard.resetAll() end
+
+    if ui.checkbox('Compare: original on the left', compare) then compare = not compare end
+    tip('Splits the screen: left half without Clarity, right half with it. Not saved.')
+    if button('Re-test all effects', 'Forgets the self-test results for this CSP build, including disabled effects, and tests everything again.') then
+      guard.resetAll()
+    end
+
+    header('Settings')
+    local usingLive = liveDirtyAt ~= nil or sessionLive or (live ~= nil and live.useLive)
+    text(usingLive and 'Using the settings from this window.' or 'Using Content Manager settings.')
+    if cmChanged then text('The settings were changed in Content Manager, so those replaced the ones made in this window.') end
+    if usingLive then
+      if button('Use Content Manager settings', 'Drops the changes made in this window.') then useIniSettings() end
+      if live then sameLine() end
+    end
+    if live then
+      if button('Reset to defaults', 'Sets every effect to the values Clarity ships with.') then useDefaults() end
+    end
 
     header('Sharpening')
-    check('Enabled##sharpen', 'sharpen')
-    slider('sharpenStrength', 'Strength', 0, 1, '%.2f')
+    check('Enabled##sharpen', 'sharpen', 'Restores detail lost to TAA, DLSS or FSR.')
+    if cfg.sharpen then slider('sharpenStrength', 'Strength', '%.2f') end
 
     header('Debanding')
-    check('Enabled##deband', 'deband')
-    slider('debandThreshold', 'Threshold', 0.002, 0.04, '%.3f')
-    slider('debandRange', 'Range', 4, 32, '%.0f px')
-    slider('dither', 'Dither', 0, 2, '%.2f')
+    check('Enabled##deband', 'deband', 'Smooths colour steps in skies, fog and dark gradients.')
+    if cfg.deband then
+      slider('debandThreshold', 'Threshold', '%.3f', 'How different neighbouring pixels may be and still count as banding. Too high blurs fine detail.')
+      slider('debandRange', 'Range', '%.0f px', 'How far to look for the other side of a band.')
+      slider('dither', 'Dither', '%.2f', 'Fine noise that hides the remaining steps. 0 turns it off.')
+    end
 
     header('Ambient occlusion')
-    check('Enabled##ao', 'ao')
-    slider('aoStrength', 'Strength', 0, 1, '%.2f')
-    slider('aoRadius', 'Radius', 0.1, 2, '%.2f m')
-    slider('aoIntensity', 'Intensity', 0.5, 4, '%.2f')
-    slider('aoBias', 'Bias', 0, 0.4, '%.2f')
-    slider('aoMaxDistance', 'Max distance', 20, 500, '%.0f m')
+    check('Enabled##ao', 'ao', 'Contact shadows from the depth buffer. Not used in VR, triple screens or custom video modes.')
+    if cfg.ao then
+      slider('aoStrength', 'Strength', '%.2f')
+      slider('aoRadius', 'Radius', '%.2f m', 'How far from a surface shadows reach.')
+      slider('aoIntensity', 'Intensity', '%.2f')
+      slider('aoBias', 'Bias', '%.2f', 'Raise if flat surfaces look dirty.')
+      slider('aoMaxDistance', 'Max distance', '%.0f m', 'AO fades out towards this distance.')
+    end
 
     header('HDR tonemapping (AgX)')
-    text('Replaces the look of your YEBIS PP filter. Turn off if you prefer your current filter colours.')
-    check('Enabled##hdr', 'hdr')
-    slider('hdrExposure', 'Exposure', -3, 3, '%+.2f EV')
-    slider('hdrKey', 'Key', 0.05, 0.5, '%.2f')
-    slider('hdrExpMin', 'Min exposure', 0.001, 1, '%.3f')
-    slider('hdrExpMax', 'Max exposure', 1, 64, '%.1f')
-    slider('hdrAdaptUp', 'Adapt to bright', 0.2, 10, '%.1f')
-    slider('hdrAdaptDown', 'Adapt to dark', 0.1, 10, '%.1f')
-    slider('hdrContrast', 'Contrast', 0.7, 1.6, '%.2f')
-    slider('hdrSaturation', 'Saturation', 0, 2, '%.2f')
-    check('Bloom', 'bloom')
-    slider('bloomStrength', 'Bloom strength', 0, 0.3, '%.3f')
-    slider('bloomThreshold', 'Bloom threshold', 0, 4, '%.2f')
+    if pureOn then
+      text('Off while Clarity hosts Pure: Pure does its own tonemapping and eye adaptation.')
+    else
+      text('Replaces the look of your YEBIS PP filter. Turn off if you prefer your current filter colours.')
+      check('Enabled##hdr', 'hdr')
+      if cfg.hdr then
+        slider('hdrExposure', 'Exposure', '%+.2f EV')
+        slider('hdrKey', 'Key', '%.2f', 'The brightness the average scene is exposed to.')
+        slider('hdrExpMin', 'Min exposure', '%.3f', 'Limit for very bright scenes.')
+        slider('hdrExpMax', 'Max exposure', '%.1f', 'Limit for very dark scenes.')
+        slider('hdrAdaptUp', 'Adapt to bright', '%.1f', 'Higher is faster.')
+        slider('hdrAdaptDown', 'Adapt to dark', '%.1f', 'Higher is faster.')
+        slider('hdrContrast', 'Contrast', '%.2f')
+        slider('hdrSaturation', 'Saturation', '%.2f')
+        check('Bloom', 'bloom')
+        if cfg.bloom then
+          slider('bloomStrength', 'Bloom strength', '%.3f')
+          slider('bloomThreshold', 'Bloom threshold', '%.2f', 'Only areas brighter than this glow.')
+        end
+      end
+    end
 
     header('Updates')
     text('Version ' .. tostring(updater.localVersion) .. ': ' .. tostring(updater.status))
     if updater.enabled() then
-      if button('Check for updates now') then updater.check(true) end
-      if button('Roll back last update') then updater.rollback() end
+      local waiting = type(updater.waiting) == 'function' and updater.waiting()
+      if waiting then
+        if button('Install ' .. waiting .. ' now', 'The image may flicker for a moment while the filter reloads.') then updater.applyNow() end
+      elseif not updater.busy then
+        if button('Check for updates now', 'Also offers a version you rolled back before.') then updater.check(true) end
+      end
+      if type(updater.canRollback) == 'function' and updater.canRollback() then
+        sameLine()
+        if button('Roll back last update', 'Restores the previous version. The version removed is not installed again on this CSP build unless you check for updates here.') then
+          updater.rollback()
+        end
+      end
     end
   end
 end
@@ -642,6 +814,7 @@ end
 -- ---------------------------------------------------------------------------
 
 local function dispose()
+  flushLive(true)
   disposeCanvas(cv.ao); disposeCanvas(cv.bloom); disposeCanvas(cv.lum)
   disposeCanvas(cv.adaptA); disposeCanvas(cv.adaptB)
   cv = {}

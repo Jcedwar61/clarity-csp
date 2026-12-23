@@ -7,8 +7,10 @@
     1. Each feature runs on probation, one at a time, the first time it's used
        on a given CSP build. Before it starts, its name is written to `pending`.
     2. After PROBATION_FRAMES clean frames, it's marked verified for this build.
-    3. If the script dies mid-probation, `pending` is still set on the next load,
-       so that feature is marked broken for this build and skipped.
+    3. If the script dies mid-probation, `pending` is still set on the next load.
+       Quitting the game or changing a setting at that moment looks exactly the same as
+       a crash, so the first time only counts as a strike and the feature is tested again.
+       The second time in a row, it's marked broken for this build and skipped.
     4. Verdicts are keyed by CSP build + CSP shader templates + Clarity version. When
        any of them changes (CSP upgrade, CSP downgrade, Clarity update or rollback),
        all verdicts reset and every feature is tested again automatically.
@@ -30,7 +32,7 @@ local stallFrames = 0
 local buildCode = 0
 
 local function resetVerdicts()
-  store.pending, store.broken, store.verified = '', '', ''
+  store.pending, store.broken, store.verified, store.strike = '', '', '', ''
   state.broken, state.verified = {}, {}
   probationFrames, stallFrames = 0, 0
 end
@@ -48,7 +50,7 @@ local function joinSet(t)
   return table.concat(r, ',')
 end
 
-local memoryStore = { build = 0, buildName = '', key = '', pending = '', broken = '', verified = '' }
+local memoryStore = { build = 0, buildName = '', key = '', pending = '', broken = '', verified = '', strike = '' }
 
 ---@param key string @Identity of what's being tested: CSP build, template fingerprint, Clarity version.
 ---@param storeLib table @lib/store.lua (file-backed, survives reloads and crashes).
@@ -62,6 +64,7 @@ function guard.init(caps, key, build, buildName, storeLib)
       pending = '',
       broken = '',
       verified = '',
+      strike = '',
     })
     if ok and s then
       store = s
@@ -92,10 +95,16 @@ function guard.init(caps, key, build, buildName, storeLib)
     guard.cspChanged = true
   elseif store.pending ~= '' then
     -- Previous run died while this feature was on probation.
-    local b = splitSet(store.broken)
-    b[store.pending] = true
-    store.broken = joinSet(b)
-    guard.lastCrash = store.pending
+    if store.strike == store.pending then
+      local b = splitSet(store.broken)
+      b[store.pending] = true
+      store.broken = joinSet(b)
+      guard.lastCrash = store.pending
+      store.strike = ''
+    else
+      store.strike = store.pending
+      guard.lastInterrupted = store.pending
+    end
     store.pending = ''
   end
 
@@ -140,6 +149,7 @@ function guard.endFrame(executed)
     probationFrames = probationFrames + 1
     if probationFrames >= PROBATION_FRAMES then
       state.verified[store.pending] = true
+      if store.strike == store.pending then store.strike = '' end
       store.verified = joinSet(state.verified)
       store.pending = ''
       probationFrames = 0

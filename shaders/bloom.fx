@@ -7,7 +7,9 @@ float4 main(PS_IN pin) {
     + txHdr.SampleLevel(samLinearClamp, pin.Tex + float2( o.x, -o.y), 0).rgb
     + txHdr.SampleLevel(samLinearClamp, pin.Tex + float2(-o.x,  o.y), 0).rgb
     + txHdr.SampleLevel(samLinearClamp, pin.Tex + float2( o.x,  o.y), 0).rgb;
-  c *= 0.25;
+  // One NaN, infinite or negative pixel would otherwise spread through every mip as a black or
+  // white blotch across the screen.
+  c = min(max(c * 0.25, 0), 1e4);
 
   float avgLog = txAdapt.SampleLevel(samPointClamp, float2(0.5, 0.5), 0).r;
   float exposure = clamp(gKey / exp(avgLog), gExposureMin, gExposureMax) * gExposureMul;

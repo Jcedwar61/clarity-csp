@@ -176,9 +176,9 @@ local function hotReload()
   local newImpl, err = loadCore()
   if not newImpl then
     ac.warn('Clarity: new core failed to load (' .. tostring(err) .. '), rolling back')
-    updater.rollback(true)
+    local rolledBack = updater.rollback(true)
+    updater.status = 'Update failed to load ' .. (rolledBack and 'and was rolled back: ' or 'and could not be rolled back: ') .. tostring(err)
     newImpl, err = loadCore()
-    updater.status = 'Update failed to load and was rolled back: ' .. tostring(err)
   end
   if newImpl then
     if impl and type(impl.dispose) == 'function' then pcall(impl.dispose) end
@@ -201,7 +201,7 @@ local passthroughParams = {
   blendMode = caps.enum('render.BlendMode.Opaque', nil),
   depthMode = caps.enum('render.DepthMode.Off', nil),
   textures = { txInput = 'dynamic::screen' },
-  shader = 'float4 main(PS_IN pin) { return txInput.SampleLevel(samLinearClamp, pin.Tex, 0); }',
+  shader = 'float4 main(PS_IN pin) { return float4(txInput.SampleLevel(samLinearClamp, pin.Tex, 0).rgb, 1); }',
 }
 
 local function passthrough()
@@ -216,6 +216,23 @@ local function passthrough()
     passthroughParams.p1, passthroughParams.p2, passthroughParams.depthMode = vec2(0, 0), size, nil
     pcall(ui.renderShader, passthroughParams)
   end
+end
+
+---CSP reloads the filter when an update replaces its files, so only do that when nobody is driving.
+local function safeToUpdate()
+  local ok, v = pcall(function ()
+    local sim = ac.getSim()
+    return sim.isInMainMenu or sim.isPaused or sim.isReplayActive
+  end)
+  return not ok or v == true -- a CSP without these fields: don't hold updates back forever
+end
+
+local lastWarnTime, lastWarnText = -1e9, nil
+local function warnThrottled(msg)
+  local now = os.clock()
+  if msg == lastWarnText and now - lastWarnTime < 10 then return end
+  lastWarnTime, lastWarnText = now, msg
+  ac.warn(msg)
 end
 
 local frames = 0
@@ -233,7 +250,7 @@ function script.update(dt)
   if impl then
     local ok, err = pcall(impl.update, dt)
     if not ok then
-      ac.warn('Clarity: frame error: ' .. tostring(err))
+      warnThrottled('Clarity: frame error: ' .. tostring(err))
       if purehost.available then purehost.drawDirect(dt)
       elseif type(impl.bypass) == 'function' then pcall(impl.bypass, ui.windowSize())
       else passthrough() end
@@ -247,6 +264,7 @@ function script.update(dt)
   if frames == FIRST_CHECK_FRAME or frames % PERIODIC_CHECK_FRAMES == 0 then
     pcall(updater.check, false)
   end
+  if updater.waiting() then updater.tick(safeToUpdate()) end
 end
 
 -- ---------------------------------------------------------------------------

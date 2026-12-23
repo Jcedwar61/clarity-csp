@@ -64,12 +64,14 @@ float3 cl_fetch(float2 uv, CLContext ctx) {
 #ifdef CL_AO
 // Joint-bilateral 3x3 upsample of half-res AO, weighted by depth similarity.
 float cl_ao(float2 uv) {
-  float2 center = txAO.SampleLevel(samLinearClamp, uv, 0).rg;
+  // Point-sampled, so the reference is a depth that really exists: a filtered one falls between
+  // foreground and background at silhouettes, matches no neighbour, and leaves dark outlines.
+  float center = txAO.SampleLevel(samPointClamp, uv, 0).g;
   float sum = 0, wsum = 0;
   [unroll] for (int y = -1; y <= 1; ++y)
   [unroll] for (int x = -1; x <= 1; ++x) {
     float2 s = txAO.SampleLevel(samPointClamp, uv + float2(x, y) * gAOTexel, 0).rg;
-    float w = exp(-abs(s.y - center.y) / max(center.y * 0.05, 0.02));
+    float w = exp(-abs(s.y - center) / max(center * 0.05, 0.02));
     sum += s.x * w;
     wsum += w;
   }
@@ -122,7 +124,7 @@ float4 main(PS_IN pin) {
     float a = r1 * 6.28318531;
     float rad = lerp(2, gDebandRange, r2);
     float2 o = float2(cos(a), sin(a)) * rad * gTexel;
-    float2 p = float2(-o.y, o.x) * (gTexel.x / gTexel.y);
+    float2 p = float2(-sin(a), cos(a)) * rad * gTexel; // o turned by 90 degrees, in pixels
     float3 s0 = cl_fetch(uv + o, ctx);
     float3 s1 = cl_fetch(uv - o, ctx);
     float3 s2 = cl_fetch(uv + p, ctx);
@@ -152,5 +154,10 @@ float4 main(PS_IN pin) {
   }
 #endif
 
-  return float4(saturate(c), 1);
+  // Before/after comparison (gSplit > 0): the untouched image on the left, with a thin divider.
+  float3 original = txInput.SampleLevel(samLinearClamp, uv, 0).rgb;
+  c = gSplit > 0 && uv.x < gSplit ? original : saturate(c);
+  c = gSplit > 0 && abs(uv.x - gSplit) < gTexel.x ? 1 : c;
+
+  return float4(c, 1);
 }

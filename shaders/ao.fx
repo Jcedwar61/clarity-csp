@@ -28,10 +28,15 @@ float4 main(PS_IN pin) {
   }
 
   // Normal from depth, picking the side with the smaller depth step to stay sharp at edges.
-  float3 Pr = cl_viewPos(uv + float2(gTexel.x, 0));
-  float3 Pl = cl_viewPos(uv - float2(gTexel.x, 0));
-  float3 Pd = cl_viewPos(uv + float2(0, gTexel.y));
-  float3 Pu = cl_viewPos(uv - float2(0, gTexel.y));
+  // Step by at least one texel of the depth buffer: with DLSS or FSR upscaling it is smaller than
+  // the screen, and a one-pixel step would read the same texel twice and flatten the normal.
+  float2 depthSize;
+  txSceneDepth.GetDimensions(depthSize.x, depthSize.y);
+  float2 tap = max(gTexel, 1 / max(depthSize, 1));
+  float3 Pr = cl_viewPos(uv + float2(tap.x, 0));
+  float3 Pl = cl_viewPos(uv - float2(tap.x, 0));
+  float3 Pd = cl_viewPos(uv + float2(0, tap.y));
+  float3 Pu = cl_viewPos(uv - float2(0, tap.y));
   float3 dx = abs(Pr.z - P.z) < abs(P.z - Pl.z) ? Pr - P : P - Pl;
   float3 dy = abs(Pd.z - P.z) < abs(P.z - Pu.z) ? Pd - P : P - Pu;
   float3 N = normalize(cross(dx, dy));
