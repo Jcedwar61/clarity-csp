@@ -50,7 +50,6 @@ local DEFAULTS = {
   hdr = false, hdrExposure = 0, hdrKey = 0.18, hdrExpMin = 0.03, hdrExpMax = 8,
   hdrAdaptUp = 3, hdrAdaptDown = 1.2, hdrContrast = 1.1, hdrSaturation = 1.1,
   bloom = true, bloomStrength = 0.06, bloomThreshold = 1.0,
-  updateUrl = '', updateOnCspChange = true, updateIntervalHours = 24,
 }
 
 -- Allowed range of every numeric setting: used by the panel sliders, and to keep a hand-edited
@@ -71,11 +70,6 @@ local function sanitize(c)
     c[k] = math.max(r[1], math.min(r[2], v))
   end
   return c
-end
-
-local LIVE_KEYS = {}
-for k in pairs(DEFAULTS) do
-  if not k:find('^update') then LIVE_KEYS[k] = true end
 end
 
 local function copyTable(t)
@@ -107,9 +101,6 @@ local function readIni()
   c.hdr, c.hdrExposure, c.hdrKey, c.hdrExpMin, c.hdrExpMax = s.ENABLED, s.EXPOSURE, s.KEY, s.EXPOSURE_MIN, s.EXPOSURE_MAX
   c.hdrAdaptUp, c.hdrAdaptDown, c.hdrContrast, c.hdrSaturation = s.ADAPT_UP, s.ADAPT_DOWN, s.CONTRAST, s.SATURATION
   c.bloom, c.bloomStrength, c.bloomThreshold = s.BLOOM, s.BLOOM_STRENGTH, s.BLOOM_THRESHOLD
-  s = section('CLARITY_UPDATES', { URL = c.updateUrl, CHECK_ON_CSP_CHANGE = c.updateOnCspChange, CHECK_INTERVAL_HOURS = c.updateIntervalHours })
-  c.updateUrl = tostring(s.URL or ''):match('^%s*(.-)%s*$')
-  c.updateOnCspChange, c.updateIntervalHours = s.CHECK_ON_CSP_CHANGE, s.CHECK_INTERVAL_HOURS
   return c
 end
 
@@ -118,7 +109,7 @@ local iniCfg = sanitize(readIni())
 -- Fingerprint of the Content Manager settings, to notice when they were edited there.
 local function stampOf(c)
   local keys = {}
-  for k in pairs(LIVE_KEYS) do keys[#keys + 1] = k end
+  for k in pairs(DEFAULTS) do keys[#keys + 1] = k end
   table.sort(keys)
   local h = 5381
   for _, k in ipairs(keys) do
@@ -136,7 +127,7 @@ if env.store then
   -- File-backed store outside the folders CSP watches (ac.storage might be saved next to the
   -- filter's settings file, and any change there makes CSP reload the filter).
   local layout = { useLive = false, iniStamp = 0 }
-  for k in pairs(LIVE_KEYS) do layout[k] = iniCfg[k] end
+  for k in pairs(DEFAULTS) do layout[k] = iniCfg[k] end
   local ok, s = pcall(env.store.open, 'live', layout)
   if ok and s then live = s end
 end
@@ -151,7 +142,7 @@ if live and live.useLive then
   end
 end
 if live and live.useLive then
-  for k in pairs(LIVE_KEYS) do
+  for k in pairs(DEFAULTS) do
     if live[k] ~= nil then cfg[k] = live[k] end
   end
   sanitize(cfg)
@@ -159,11 +150,11 @@ end
 
 local sessionLive = false -- panel settings are in use (also when they can't be saved)
 local function markLive()
-  sessionLive = true
+  sessionLive, cmChanged = true, false
   if not live then return end
   live.useLive = true
   live.iniStamp = iniStamp
-  for k in pairs(LIVE_KEYS) do live[k] = cfg[k] end
+  for k in pairs(DEFAULTS) do live[k] = cfg[k] end
 end
 
 -- A slider being dragged changes every frame: save once it has been still for a moment.
@@ -183,7 +174,7 @@ local function useIniSettings()
 end
 
 local function useDefaults()
-  for k in pairs(LIVE_KEYS) do cfg[k] = DEFAULTS[k] end
+  for k in pairs(DEFAULTS) do cfg[k] = DEFAULTS[k] end
   markLive()
 end
 
@@ -231,9 +222,9 @@ local function ensureCanvases(size, wantAO, wantHDR, wantBloom)
     ready.ao, ready.bloom = false, false
     res.w, res.h = w, h
   end
-  local half = vec2(math.max(1, math.floor(w / 2)), math.max(1, math.floor(h / 2)))
+  local function half() return vec2(math.max(1, math.floor(w / 2)), math.max(1, math.floor(h / 2))) end
   if wantAO and not cv.ao then
-    cv.ao = newCanvas(half, 1, FMT_RG16F)
+    cv.ao = newCanvas(half(), 1, FMT_RG16F)
     if cv.ao then pcall(cv.ao.clear, cv.ao, rgbm(1, 1000, 0, 1)) end
   end
   if wantHDR and not cv.lum then
@@ -243,7 +234,7 @@ local function ensureCanvases(size, wantAO, wantHDR, wantBloom)
     ready.lum, ready.adapt = false, 0
   end
   if wantBloom and not cv.bloom then
-    cv.bloom = newCanvas(half, 6, FMT_RGBA16F)
+    cv.bloom = newCanvas(half(), 6, FMT_RGBA16F)
     ready.bloom = false
   end
   -- Free memory for features that got switched off, after a moment: the final pass keeps using
@@ -371,7 +362,7 @@ local function checkHdrSignal(sim)
   local c = currentAdapt()
   if not c or type(c.accessData) ~= 'function' then return end
   hdrProbe.busy = true
-  pcall(c.accessData, c, function (err, data)
+  local started = pcall(c.accessData, c, function (err, data)
     hdrProbe.busy = false
     if err or not data then return end
     local ok, value = pcall(data.floatValue, data, 0, 0)
@@ -380,21 +371,24 @@ local function checkHdrSignal(sim)
     if value <= -9.19 then -- every pixel at the floor of lum.fx, log(1e-4): no data at all
       hdrProbe.emptyHits = hdrProbe.emptyHits + 1
       if hdrProbe.emptyHits >= 5 then -- 10 s without a single lit pixel
+        hdrProbe.emptyHits = 0 -- a re-test gets the full 10 s again
         guard.markBroken('hdr', 'dynamic::hdr returned an empty image on this build')
       end
     else
       hdrProbe.emptyHits = 0
     end
   end)
+  if not started then hdrProbe.busy = false end
 end
 
 local finalCache = {}
 
-local function finalParamsFor(defs)
-  local key = (defs.CL_HDR and 'H' or '') .. (defs.CL_BLOOM and 'B' or '') .. (defs.CL_AO and 'A' or '')
-    .. (defs.CL_SHARPEN and 'S' or '') .. (defs.CL_DEBAND and 'D' or '') .. (defs.CL_DITHER and 'T' or '')
+---The final pass for a combination of effects. Runs every frame, so only a new combination allocates.
+local function finalParamsFor(hdr, bloom, ao, sharpen, deband, dither)
+  local key = (hdr and 1 or 0) + (bloom and 2 or 0) + (ao and 4 or 0) + (sharpen and 8 or 0) + (deband and 16 or 0) + (dither and 32 or 0)
   local p = finalCache[key]
   if p then return p end
+  local defs = { CL_HDR = hdr, CL_BLOOM = bloom, CL_AO = ao, CL_SHARPEN = sharpen, CL_DEBAND = deband, CL_DITHER = dither }
   p = {
     async = true,
     blendMode = BLEND_OPAQUE,
@@ -469,8 +463,8 @@ if not useFullscreen then
 end
 
 local function drawPass(p, size)
-  if not useFullscreen then p.p2 = vec2(size.x, size.y) end
   if useFullscreen then return render.fullscreenPass(p) end
+  p.p2 = vec2(size.x, size.y)
   return ui.renderShader(p)
 end
 
@@ -547,7 +541,12 @@ local function runFeature(name, fn, ...)
   return ok
 end
 
-local coreErrors = 0
+local coreErrors, pureErrors = 0, 0
+
+---Pure's own image if it's hosted, otherwise (or if Pure fails too) the untouched one.
+local function drawWithoutClarity(dt, size)
+  if not (pureOn and pure.drawDirect(dt)) then drawBypass(size) end
+end
 
 local function update(dt)
   frame = frame + 1
@@ -565,13 +564,13 @@ local function update(dt)
       warnedCore = true
       ac.warn('Clarity: core pass failed on this CSP build; passing image through untouched.')
     end
-    if pureOn then pure.drawDirect(dt) else drawBypass(size) end
+    drawWithoutClarity(dt, size)
     return
   end
 
   -- Pure capture failed on this CSP build: Pure draws itself, Clarity stays out of the way.
   if pureOn and guard.isBroken('pure') then
-    pure.drawDirect(dt)
+    drawWithoutClarity(dt, size)
     return
   end
 
@@ -580,15 +579,21 @@ local function update(dt)
   local input = 'dynamic::screen'
   if pureOn then
     if not active.pure then
-      pure.drawDirect(dt)
+      drawWithoutClarity(dt, size)
       return
     end
     local okPure, captured = pcall(pure.render, dt, size)
     if not okPure or not captured then
-      guard.markBroken('pure', captured)
-      pure.drawDirect(dt)
+      -- As with the core below: once it has passed its self-test, only an error that persists counts.
+      pureErrors = pureErrors + 1
+      if pureErrors >= 30 or not guard.isVerified('pure') then
+        pureErrors = 0
+        guard.markBroken('pure', captured)
+      end
+      drawWithoutClarity(dt, size)
       return
     end
+    pureErrors = 0
     input = captured
   end
 
@@ -600,16 +605,6 @@ local function update(dt)
   end
   if active.bloom and cv.bloom and ready.adapt >= 2 then runFeature('bloom', runBloom, size) end
 
-  local hdrOn = active.hdr and ready.adapt >= 2 and not guard.isBroken('hdr')
-  local defs = {
-    CL_HDR = hdrOn or false,
-    CL_BLOOM = (hdrOn and active.bloom and ready.bloom) or false,
-    CL_AO = (active.ao and ready.ao and cv.ao ~= nil) or false,
-    CL_SHARPEN = active.sharpen or false,
-    CL_DEBAND = active.deband or false,
-    CL_DITHER = (active.deband and cfg.dither > 0) or false,
-  }
-
   -- Until the final pass itself has passed its self-test, just copy the (possibly Pure) image.
   if not active.core then
     drawBypass(size, input)
@@ -617,7 +612,15 @@ local function update(dt)
     return
   end
 
-  local p = finalParamsFor(defs)
+  -- An effect whose pass failed just now is out of this frame's final pass already.
+  local hdrOn = active.hdr == true and ready.adapt >= 2 and not guard.isBroken('hdr')
+  local p = finalParamsFor(
+    hdrOn,
+    hdrOn and active.bloom == true and ready.bloom and not guard.isBroken('bloom'),
+    active.ao == true and ready.ao and cv.ao ~= nil and not guard.isBroken('ao'),
+    active.sharpen == true,
+    active.deband == true,
+    active.deband == true and cfg.dither > 0)
   fillFinal(p, input, size)
   local drawn = p
   local ok, result = pcall(drawPass, p, size)
@@ -800,7 +803,7 @@ if C.feature.panel then
         if button('Check for updates now', 'Also offers a version you rolled back before.') then updater.check(true) end
       end
       if type(updater.canRollback) == 'function' and updater.canRollback() then
-        sameLine()
+        if waiting or not updater.busy then sameLine() end
         if button('Roll back last update', 'Restores the previous version. The version removed is not installed again on this CSP build unless you check for updates here.') then
           updater.rollback()
         end
@@ -824,6 +827,7 @@ return {
   update = update,
   panel = panel,
   dispose = dispose,
+  flush = function () flushLive(true) end, -- before a newer core takes over
   bypass = drawBypass,
 }
 

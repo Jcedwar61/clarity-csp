@@ -21,6 +21,7 @@ local purehost = {
 }
 
 local C, canvas, canvasW, canvasH, pureScript
+local captured = false -- the canvas holds a finished image
 
 local function activeWeatherFX()
   local impl = ''
@@ -101,7 +102,7 @@ local function ensureCanvas(size)
   local w, h = math.max(1, math.floor(size.x)), math.max(1, math.floor(size.y))
   if canvas and w == canvasW and h == canvasH then return canvas end
   if canvas and type(canvas.dispose) == 'function' then pcall(canvas.dispose, canvas) end
-  canvas = nil
+  canvas, captured = nil, false
   local fmt = render.TextureFormat and render.TextureFormat.R16G16B16A16 and render.TextureFormat.R16G16B16A16.Float
   local okC, c
   if fmt then okC, c = pcall(ui.ExtraCanvas, vec2(w, h), 1, render.AntialiasingMode and render.AntialiasingMode.None or 0, fmt) end
@@ -119,7 +120,9 @@ function purehost.render(dt, size)
   local draws = 0
   ui.renderShader = function (params)
     draws = draws + 1
-    return target:updateWithShader(params)
+    local drawn = target:updateWithShader(params)
+    if drawn ~= false then captured = true end
+    return drawn
   end
   if ui.renderShader == original then error('ui.renderShader cannot be redirected on this CSP') end
   local ok, err = pcall(pureScript.update, dt)
@@ -133,6 +136,8 @@ function purehost.render(dt, size)
     return 'dynamic::screen'
   end
   purehost.missedFrames = 0
+  -- Pure's shader is still compiling and the canvas is empty: the plain image, not a black one.
+  if not captured then return 'dynamic::screen' end
   return target
 end
 

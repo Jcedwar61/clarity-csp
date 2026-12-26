@@ -110,6 +110,12 @@ local function safe(fn)
   end
 end
 
+---Starts a request. An error here must not leave the updater "busy" for the rest of the session.
+local function request(url, callback)
+  local ok, err = pcall(web.get, url, safe(callback))
+  if not ok then finish('Request failed: ' .. tostring(err), true) end
+end
+
 local stateRoot -- outside every folder CSP watches (see lib/store.lua)
 
 ---Reads `KEY = value` from manifest text with plain patterns (no INI parser quirks).
@@ -384,7 +390,7 @@ local function install(release, why)
       return
     end
 
-    web.get(base .. f.rel, safe(function (err, response)
+    request(base .. f.rel, function (err, response)
       if err or not response or response.status ~= 200 or type(response.body) ~= 'string' then
         return finish('Download failed for ' .. f.rel .. ': ' .. tostring(err or (response and response.status)), true)
       end
@@ -393,7 +399,7 @@ local function install(release, why)
       end
       files[#files + 1] = { rel = f.rel, data = response.body }
       nextFile()
-    end))
+    end)
   end
   nextFile()
 end
@@ -409,7 +415,7 @@ function updater.check(force)
   updater.busy = true
   updater.status = 'Checking for a release for CSP build ' .. tostring(buildCode) .. '...'
   local mine = generation
-  web.get(cfg.updateUrl, safe(function (err, response)
+  request(cfg.updateUrl, function (err, response)
     if mine ~= generation then
       updater.busy = false -- rolled back meanwhile: this check no longer counts
       return
@@ -438,7 +444,7 @@ function updater.check(force)
       return install(release, 'Switched to the release for this CSP')
     end
     finish('Up to date (' .. updater.localVersion .. ', CSP build ' .. tostring(buildCode) .. skipNote() .. ')')
-  end))
+  end)
 end
 
 ---True if the last update can be rolled back.
@@ -460,6 +466,8 @@ function updater.rollback(silent)
     return false
   end
   local fromVersion, toVersion = updater.localVersion, store.backupVersion
+  -- Second try, after the first one restored the version number but not every file.
+  if fromVersion == toVersion and store.skipVersion ~= '' then fromVersion = store.skipVersion end
   staged = nil
   generation = generation + 1
   -- Record first: the reload CSP triggers after the writes must find it.
@@ -472,7 +480,9 @@ function updater.rollback(silent)
   if not failed then removeAdded() end
   readLocalManifest()
   if failed then
-    -- Keep the backup, so it can be tried again.
+    -- Keep the backup, and the version it belongs to, so it can be tried again.
+    store.installedVersion = updater.localVersion
+    store.installedMin, store.installedMax = localMin, localMax
     store.lastResult = 'Roll back failed writing ' .. failed .. '; try again'
   else
     deleteBackup(files)

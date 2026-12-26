@@ -271,6 +271,43 @@ test('update: an older CSP gets the newest release that covers it', function ()
   eq(newUpdater(3000).localCompatible(), true, 'compatible after switch')
 end)
 
+test('update: a roll back that could not write a file can be tried again', function ()
+  mock.install(host)
+  local up = updateTo110()
+  up.tick(true)
+  mock.failSave = DIR .. '/manifest.ini' -- core/main.lua is restored, manifest.ini is not
+  eq(up.rollback(), false, 'first try')
+  has(up.status, 'try again', 'status')
+  eq(up.canRollback(), true, 'offered again')
+  eq(newUpdater().canRollback(), true, 'offered again after a reload')
+  mock.failSave = DIR .. '/core/main.lua' -- now the other way round: the old version number is back
+  eq(up.rollback(), false, 'second try')
+  eq(up.canRollback(), true, 'offered a third time')
+  eq(up.rollback(), true, 'third try')
+  eq(mock.fs[DIR .. '/manifest.ini'], manifest('1.0.0'), 'manifest')
+  has(up.status, 'Rolled back from 1.1.0 to 1.0.0', 'status')
+  mock.now = mock.now + 25 * 3600
+  up.check(false)
+  mock.pump()
+  eq(up.waiting(), nil, 'installs the removed version again')
+end)
+
+test('update: an error while sending a request does not block later checks', function ()
+  mock.install(host)
+  installLocal('1.0.0')
+  publish({ { version = '1.1.0' } })
+  local up = newUpdater()
+  local get = web.get
+  web.get = function () error('no network') end
+  pcall(up.check, true)
+  eq(up.busy, false, 'busy')
+  has(up.status, 'no network', 'status')
+  web.get = get
+  up.check(true)
+  mock.pump()
+  eq(up.waiting(), '1.1.0', 'waiting')
+end)
+
 -- ---------------------------------------------------------------------------
 -- Crash guard
 -- ---------------------------------------------------------------------------
@@ -467,6 +504,108 @@ test('filter: the previous look stays while a new combination of effects compile
   eq(mock.lastFinal.defines ~= nil and mock.lastFinal.defines.CL_AO, true, 'AO look while compiling')
   step(40)
   eq(mock.lastFinal.defines ~= nil and mock.lastFinal.defines.CL_AO, false, 'AO look once compiled')
+end)
+
+test('filter: an effect that fails stops being drawn in the same frame', function ()
+  runFilter({ expectWarning = true })
+  eq(mock.lastFinal.defines.CL_AO, true, 'AO before')
+  mock.failAO = true
+  script.update(1 / 60)
+  eq(mock.lastFinal.defines.CL_AO, false, 'AO in the frame it failed')
+  has(mock.fs[STATE .. '/guard.ini'], 'broken=ao\n', 'guard state')
+end)
+
+test('filter: HDR gets its full ten seconds again after a re-test', function ()
+  runFilter({ settings = { CLARITY_HDR = { ENABLED = true } }, hdrEmpty = true, expectWarning = true,
+    ui = { ['Re-test all effects'] = true } }, 1500)
+  has(mock.fs[STATE .. '/guard.ini'], 'broken=hdr', 'before')
+  openPanel()
+  for _ = 1, 60 * 13 do
+    mock.clock = mock.clock + 1 / 60
+    script.update(1 / 60)
+  end
+  has(mock.fs[STATE .. '/guard.ini'], 'broken=\n', 'soon after the re-test')
+end)
+
+test('filter: re-testing clears the notes about the last crash', function ()
+  runFilter({}, 5)
+  for _ = 1, 2 do runFilter({ keepFiles = true, expectWarning = true, ui = { ['Re-test all effects'] = true } }, 5) end
+  local function noted()
+    mock.texts = {}
+    openPanel()
+    for _, t in ipairs(mock.texts) do if tostring(t):find('stopped the filter twice', 1, true) then return true end end
+    return false
+  end
+  eq(noted(), true, 'note before') -- drawn before the button is reached
+  eq(noted(), false, 'note after')
+end)
+
+test('filter: HDR stays off when the canvas template lacks a sampler its shaders use', function ()
+  runFilter({ settings = { CLARITY_HDR = { ENABLED = true } }, templates = {
+    ['fullscreen.fx'] = 'samLinearClamp samPointClamp PosH linearizeDepth',
+    ['ui.fx'] = 'samLinearClamp PosH',
+  } }, 1000)
+  eq(mock.lastFinal.defines.CL_HDR, false, 'HDR')
+  eq(mock.lastFinal.defines.CL_AO, true, 'AO')
+end)
+
+test('filter: a slider moved just before an update is applied is kept', function ()
+  local new = 'https://example.test/9.9.9/core/main.lua'
+  local core = host.read(REPO .. '/core/main.lua')
+  mock.now = 1000000
+  runFilter({ slide = { ['##sharpenStrength'] = 0.8 }, ui = { ['Install 9.9.9 now'] = true },
+    settings = { CLARITY_UPDATES = { URL = URL } } }, 20)
+  mock.remote[new] = core
+  mock.remote[URL] = '[RELEASE_0]\nVERSION=9.9.9\nBASE_URL=https://example.test/9.9.9/\n[RELEASE_0_FILE_0]\nPATH=core/main.lua\nSHA256='
+    .. host.sha256(core) .. '\n'
+  for _ = 1, 20 do script.update(1 / 60) end
+  mock.pump()
+  script.update(1 / 60)
+  openPanel() -- moves the slider and presses Install in the same frame
+  mock.settingsWindow = nil
+  for _ = 1, 400 do
+    mock.clock = mock.clock + 1 / 60
+    script.update(1 / 60)
+  end
+  eq(#mock.queue, 0, 'requests left')
+  has(table.concat(mock.logs, '\n'), 'core reloaded', 'log')
+  eq(mock.lastFinal.values.gSharpen, 0.8, 'slider')
+end)
+
+test('pure: hosted, with Clarity on top', function ()
+  runFilter({ pure = { update = function () ui.renderShader({ pure = true }) end } })
+  has(mock.fs[STATE .. '/guard.ini'], 'verified=ao,core,deband,pure,sharpen', 'guard state')
+  eq(type(mock.lastFinal.textures.txInput), 'table', 'input is the capture')
+  openPanel()
+end)
+
+test('pure: no black picture while its shader compiles', function ()
+  runFilter({ pure = { update = function () ui.renderShader({ pure = true }) end } }, 0)
+  mock.pureCompiled = false
+  script.update(1 / 60)
+  eq(mock.lastFinal.textures.txInput, 'dynamic::screen', 'input while nothing was captured yet')
+  mock.pureCompiled = true
+  script.update(1 / 60)
+  eq(type(mock.lastFinal.textures.txInput), 'table', 'input once captured')
+end)
+
+test('pure: a brief error in Pure does not switch the effects off for good', function ()
+  local fail = false
+  runFilter({ expectWarning = true, pure = { update = function ()
+    if fail then error('pure hiccup') end
+    ui.renderShader({ pure = true })
+  end } })
+  fail = true
+  mock.lastFinal = nil
+  for _ = 1, 3 do script.update(1 / 60) end
+  eq(mock.lastFinal ~= nil, true, 'something is drawn while Pure fails')
+  fail = false
+  script.update(1 / 60)
+  has(mock.fs[STATE .. '/guard.ini'], 'broken=\n', 'after a hiccup')
+  eq(mock.lastFinal.defines ~= nil and mock.lastFinal.defines.CL_SHARPEN, true, 'effects are back')
+  fail = true
+  for _ = 1, 40 do script.update(1 / 60) end
+  has(mock.fs[STATE .. '/guard.ini'], 'broken=pure\n', 'after it keeps failing')
 end)
 
 host.out(('%d tests, %d failed'):format(count, failures))

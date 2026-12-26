@@ -35,6 +35,7 @@ local function resetVerdicts()
   store.pending, store.broken, store.verified, store.strike = '', '', '', ''
   state.broken, state.verified = {}, {}
   probationFrames, stallFrames = 0, 0
+  guard.lastCrash, guard.lastInterrupted = nil, nil
 end
 
 local function splitSet(s)
@@ -183,15 +184,6 @@ function guard.rekey(key)
     resetVerdicts()
     guard.cspChanged = true
   end
-end
-
-function guard.summary()
-  return {
-    build = buildCode,
-    pending = store.pending,
-    broken = store.broken,
-    verified = store.verified,
-  }
 end
 
 return guard

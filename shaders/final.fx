@@ -79,7 +79,7 @@ float cl_ao(float2 uv) {
 }
 #endif
 
-float4 main(PS_IN pin) {
+float3 cl_effects(PS_IN pin) {
   float2 uv = pin.Tex;
 
   CLContext ctx;
@@ -127,22 +127,26 @@ float4 main(PS_IN pin) {
     float2 p = float2(-sin(a), cos(a)) * rad * gTexel; // o turned by 90 degrees, in pixels
     float3 s0 = cl_fetch(uv + o, ctx);
     float3 s1 = cl_fetch(uv - o, ctx);
-    float3 s2 = cl_fetch(uv + p, ctx);
-    float3 s3 = cl_fetch(uv - p, ctx);
-    float3 avg = (s0 + s1 + s2 + s3) * 0.25;
-    float3 d = max(max(abs(s0 - c), abs(s1 - c)), max(abs(s2 - c), abs(s3 - c)));
-    float md = max(d.r, max(d.g, d.b));
-    c = lerp(c, avg, saturate(1 - md / gDebandThreshold));
+    float3 d = max(abs(s0 - c), abs(s1 - c));
+    // Detail, not a gradient: the other two neighbours can't change that, so skip them.
+    [branch] if (max(d.r, max(d.g, d.b)) < gDebandThreshold) {
+      float3 s2 = cl_fetch(uv + p, ctx);
+      float3 s3 = cl_fetch(uv - p, ctx);
+      float3 avg = (s0 + s1 + s2 + s3) * 0.25;
+      d = max(d, max(abs(s2 - c), abs(s3 - c)));
+      float md = max(d.r, max(d.g, d.b));
+      c = lerp(c, avg, saturate(1 - md / gDebandThreshold));
+    }
   }
 #endif
 
 #ifdef CL_AO
   {
-    float ao = cl_ao(uv);
     // Protect light sources, emissives and sky: AO should only darken lit, diffuse areas.
     float l = dot(c, CL_LUMA);
     float protect = smoothstep(0.55, 0.95, l);
-    c *= lerp(1, ao, gAOStrength * (1 - protect));
+    float strength = gAOStrength * (1 - protect);
+    [branch] if (strength > 0) c *= lerp(1, cl_ao(uv), strength);
   }
 #endif
 
@@ -154,10 +158,16 @@ float4 main(PS_IN pin) {
   }
 #endif
 
-  // Before/after comparison (gSplit > 0): the untouched image on the left, with a thin divider.
-  float3 original = txInput.SampleLevel(samLinearClamp, uv, 0).rgb;
-  c = gSplit > 0 && uv.x < gSplit ? original : saturate(c);
-  c = gSplit > 0 && abs(uv.x - gSplit) < gTexel.x ? 1 : c;
+  return saturate(c);
+}
 
+float4 main(PS_IN pin) {
+  float3 c;
+  // Before/after comparison (gSplit > 0): the untouched image on the left, with a thin divider.
+  [branch] if (gSplit > 0 && pin.Tex.x < gSplit + gTexel.x) {
+    c = pin.Tex.x > gSplit - gTexel.x ? 1 : txInput.SampleLevel(samLinearClamp, pin.Tex, 0).rgb;
+  } else {
+    c = cl_effects(pin);
+  }
   return float4(c, 1);
 }

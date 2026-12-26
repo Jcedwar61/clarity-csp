@@ -185,8 +185,8 @@ function caps.probeTemplates(c, useFullscreen)
     c.feature.ao = false
     c.reason.ao = 'installed CSP scene template has no linearizeDepth()'
   end
-  -- HDR/bloom canvases use the UI template.
-  if uiTpl and not has(uiTpl, 'samLinearClamp') then
+  -- HDR/bloom canvases use the UI template, with both samplers (adapt.fx and bloom.fx).
+  if uiTpl and not (has(uiTpl, 'samLinearClamp') and has(uiTpl, 'samPointClamp')) then
     c.feature.hdr, c.feature.bloom = false, false
     c.reason.hdr = 'installed CSP canvas template is incompatible'
     c.reason.bloom = c.reason.hdr

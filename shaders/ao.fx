@@ -23,8 +23,11 @@ float4 main(PS_IN pin) {
   float raw = cl_rawDepth(uv);
   float3 P = cl_viewPos(uv);
 
+  // The output is half-float: a distance over 65504 can become infinite, and infinity turns the
+  // sky black in the upsample.
+  float depth = min(P.z, 60000);
   if (raw >= 0.999999 || P.z > gMaxDistance || P.z <= 0) {
-    return float4(1, P.z, 0, 1);
+    return float4(1, depth, 0, 1);
   }
 
   // Normal from depth, picking the side with the smaller depth step to stay sharp at edges.
@@ -46,18 +49,22 @@ float4 main(PS_IN pin) {
   float2 radiusUV = gRadius / (2 * gTanHalfFov * P.z);
   radiusUV = min(radiusUV, 0.08);
   if (max(radiusUV.x, radiusUV.y) < gTexel.x * 1.5) {
-    return float4(1, P.z, 0, 1);
+    return float4(1, depth, 0, 1);
   }
 
   float noise = cl_ign(pin.PosH.xy + gFrame * 5.588238);
   float r2max = gRadius * gRadius;
   float occlusion = 0;
+  // Each sample is the previous direction turned by the golden angle (2.39996323 rad).
+  const float2x2 turn = float2x2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
+  float2 dir;
+  sincos(noise * 6.28318531, dir.y, dir.x);
 
   [unroll]
   for (int i = 0; i < CL_SAMPLES; ++i) {
     float t = (i + 0.5) / CL_SAMPLES;
-    float a = i * 2.39996323 + noise * 6.28318531;
-    float2 o = float2(cos(a), sin(a)) * sqrt(t) * radiusUV;
+    float2 o = dir * sqrt(t) * radiusUV;
+    dir = mul(dir, turn);
     float3 S = cl_viewPos(uv + o);
     float3 v = S - P;
     float d2 = dot(v, v);
@@ -67,5 +74,5 @@ float4 main(PS_IN pin) {
 
   float ao = saturate(1 - gIntensity * occlusion / CL_SAMPLES);
   ao = lerp(ao, 1, saturate((P.z - gMaxDistance * 0.7) / (gMaxDistance * 0.3)));
-  return float4(ao, P.z, 0, 1);
+  return float4(ao, depth, 0, 1);
 }

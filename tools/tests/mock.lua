@@ -79,7 +79,7 @@ function M.install(host, keepFs)
     getFolder = function (id) return ({ 'C:/docs/cfg/extension', 'C:/ac/extension', 'C:/ac' })[id] end,
     log = function (s) logs[#logs + 1] = tostring(s) end,
     warn = function (s) logs[#logs + 1] = 'WARN ' .. tostring(s) end,
-    checksumSHA256 = host.sha256,
+    checksumSHA256 = function (data) return host.sha256(data) end,
     INIConfig = { parse = parseIni },
   }
   web = {
@@ -98,7 +98,7 @@ function M.pump()
 end
 
 ---Adds the in-game drawing and UI API on top of install(), for running filter.lua itself.
----@param opts {dir: string, settings: table?, ui: table?, slide: table?, hdrEmpty: boolean?, keepFiles: boolean?, compileFrames: integer?}
+---@param opts {dir: string, settings: table?, ui: table?, slide: table?, hdrEmpty: boolean?, keepFiles: boolean?, compileFrames: integer?, templates: table?, pure: table?}
 function M.installGame(host, opts)
   M.install(host, opts.keepFiles and M.fs or nil)
   M.passes, M.texts, M.settingsWindow = {}, {}, nil
@@ -129,17 +129,41 @@ function M.installGame(host, opts)
       end,
     }
   end
+  for name, code in pairs(opts.templates or {}) do M.fs['C:/ac/extension/internal/shader-tpl/' .. name] = code end
   local function canvas()
     local c = {}
-    function c:updateSceneWithShader(p) M.passes[#M.passes + 1] = p return true end
-    function c:updateWithShader(p) M.passes[#M.passes + 1] = p return true end
+    function c:updateSceneWithShader(p)
+      if M.failAO then error('AO failed') end
+      M.passes[#M.passes + 1] = p
+      return true
+    end
+    function c:updateWithShader(p)
+      if p.pure then return M.pureCompiled ~= false end
+      M.passes[#M.passes + 1] = p
+      return true
+    end
     function c:mipsUpdate() end
     function c:clear() end
-    function c:dispose() end
+    function c:dispose() c.disposed = true end
     function c:accessData(cb)
       if opts.hdrEmpty then cb(nil, { floatValue = function () return math.log(1e-4) end, dispose = function () end }) end
     end
     return c
+  end
+  -- opts.pure: Pure is the WeatherFX, and its bridge calls opts.pure.update.
+  M.failAO, M.pureCompiled = nil, nil
+  if opts.pure then
+    ac.isWeatherFxActive = function () return true end
+    ac.INIConfig.cspModule = function () return { get = function () return 'pure' end } end
+    M.fs['C:/ac/extension/lua/pp-filters/pure/filter.lua'] = '-- pure'
+  end
+  M.dofile = M.dofile or dofile
+  dofile = function (path)
+    if opts.pure and tostring(path):find('pp-filters/pure/filter.lua', 1, true) then
+      script.update = opts.pure.update
+      return
+    end
+    return M.dofile(path)
   end
   -- A shader drawn with async = true is "compiling" for its first opts.compileFrames calls.
   local calls = {}

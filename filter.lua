@@ -23,7 +23,8 @@ local function scriptDir()
     d = ac.getFolder(ac.FolderID.ExtRoot) .. '/lua/pp-filters/clarity'
   end
   d = (d or '.'):gsub('\\', '/'):gsub('/+$', '')
-  if not d:match('^%a:') and type(ac.getFolder) == 'function' and ac.FolderID and ac.FolderID.Root then
+  -- Relative paths only: C:/... and network shares (//server/...) are complete already.
+  if not d:match('^%a:') and d:sub(1, 1) ~= '/' and type(ac.getFolder) == 'function' and ac.FolderID and ac.FolderID.Root then
     d = ac.getFolder(ac.FolderID.Root):gsub('\\', '/') .. '/' .. d
   end
   return d
@@ -173,8 +174,12 @@ local function hotReload()
     updater.status = updater.status .. ' Restart the session to apply.'
     return
   end
+  -- Save a setting moved a moment ago before the new core reads the settings.
+  if impl and type(impl.flush) == 'function' then pcall(impl.flush) end
   local newImpl, err = loadCore()
+  local isUpdate = reloadReason ~= 'Rolled back'
   if not newImpl then
+    isUpdate = false
     ac.warn('Clarity: new core failed to load (' .. tostring(err) .. '), rolling back')
     local rolledBack = updater.rollback(true)
     updater.status = 'Update failed to load ' .. (rolledBack and 'and was rolled back: ' or 'and could not be rolled back: ') .. tostring(err)
@@ -185,7 +190,8 @@ local function hotReload()
     impl, implError = newImpl, nil
     guard.rekey(guardKey())
     if env.cspChangeBase then
-      env.cspChange = env.cspChangeBase .. ' Clarity updated itself to ' .. clarityVersion() .. ' for this CSP.'
+      env.cspChange = env.cspChangeBase .. (isUpdate and ' Clarity updated itself to ' or ' Clarity went back to ')
+        .. clarityVersion() .. (isUpdate and ' for this CSP.' or '.')
     end
     ac.log('Clarity: core reloaded (' .. tostring(reloadReason) .. '), version ' .. clarityVersion())
   else
@@ -251,14 +257,12 @@ function script.update(dt)
     local ok, err = pcall(impl.update, dt)
     if not ok then
       warnThrottled('Clarity: frame error: ' .. tostring(err))
-      if purehost.available then purehost.drawDirect(dt)
-      elseif type(impl.bypass) == 'function' then pcall(impl.bypass, ui.windowSize())
-      else passthrough() end
+      if not (purehost.available and purehost.drawDirect(dt)) then
+        if type(impl.bypass) == 'function' then pcall(impl.bypass, ui.windowSize()) else passthrough() end
+      end
     end
-  elseif purehost.available then
-    purehost.drawDirect(dt) -- Clarity can't run: Pure still gets the screen, nothing lost
-  else
-    passthrough()
+  elseif not (purehost.available and purehost.drawDirect(dt)) then
+    passthrough() -- otherwise Clarity can't run, but Pure still gets the screen: nothing lost
   end
 
   if frames == FIRST_CHECK_FRAME or frames % PERIODIC_CHECK_FRAMES == 0 then

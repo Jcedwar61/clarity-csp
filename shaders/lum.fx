@@ -9,7 +9,8 @@ float4 main(PS_IN pin) {
   [unroll] for (int y = 0; y < 4; ++y)
   [unroll] for (int x = 0; x < 4; ++x) {
     float2 o = (float2(x, y) - 1.5) * 0.25 * gTexel;
-    l += log(max(dot(txHdr.SampleLevel(samLinearClamp, pin.Tex + o, 0).rgb, W), 1e-4));
+    // The upper limit keeps one infinite pixel from blowing up the average of the whole screen.
+    l += log(clamp(dot(txHdr.SampleLevel(samLinearClamp, pin.Tex + o, 0).rgb, W), 1e-4, 65504));
   }
   l /= 16;
   // Center-weighted metering: the middle of the screen matters more.
