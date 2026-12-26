@@ -68,7 +68,9 @@ try {
   [System.IO.File]::WriteAllText($manifestPath, $m, $utf8)
 
   Invoke-Git add manifest.ini
-  Invoke-Git commit -m "Release $Version"
+  # Nothing to commit when manifest.ini has this version already, as after a release that stopped halfway.
+  & git diff --cached --quiet
+  if ($LASTEXITCODE -ne 0) { Invoke-Git commit -m "Release $Version" }
   Invoke-Git tag $tag
   Invoke-Git push origin HEAD
   Invoke-Git push origin $tag
